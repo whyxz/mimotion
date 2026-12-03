@@ -2,30 +2,85 @@ name: 刷步数
 
 on:
   schedule:
-    - cron: '57 0,1,3,6,8,11,14,16 * * *'
+    # UTC. Three candidates per 80-minute window, 08:00–24:00 Beijing time.
+    - cron: '7,32,57 0,4,8,12 * * *'
+    - cron: '27,52 1,5,9,13 * * *'
+    - cron: '17,47 2,6,10,14 * * *'
+    - cron: '12,37 3,7,11,15 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: step-sync
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     steps:
       - name: Checkout codes
         uses: actions/checkout@v5
         with:
+          ref: master
           token: ${{ secrets.PAT }} #此处PAT需要申请，教程详见：README
 
+      - name: 检查时段并计算随机延迟
+        id: slot
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          read -r today clock_hour clock_minute clock_second \
+            < <(TZ=Asia/Shanghai date '+%F %H %M %S')
+          hour=$((10#$clock_hour))
+          if (( hour < 8 )); then
+            echo '当前不在北京时间 08:00–24:00 的执行窗口内'
+            exit 0
+          fi
+
+          elapsed=$(( (hour - 8) * 3600 + 10#$clock_minute * 60 + 10#$clock_second ))
+          window=$(( elapsed / 4800 ))
+          offset=$(( elapsed % 4800 ))
+          slot=$(printf '%s/%02d' "$today" "$window")
+          marker=.github/last-successful-step-slot
+          if [[ -f "$marker" ]]; then
+            previous=$(< "$marker")
+            if [[ "$previous" == "$slot" || "$previous" > "$slot" ]]; then
+              echo "时段 $slot 已完成"
+              exit 0
+            fi
+          fi
+
+          # 同一时段重试时使用相同的目标时间。每个时段独立取样。
+          digest=$(printf '%s/%s' "$REPOSITORY" "$slot" | sha256sum)
+          target=$(( 420 + 16#${digest:0:8} % 901 ))
+          if (( offset < target )); then
+            sleep "$(( target - offset ))"
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          printf 'key=%s\n' "$slot" >> "$GITHUB_OUTPUT"
+
       - name: Update system and install zsh
+        if: steps.slot.outputs.run == 'true'
         run: |
           sudo -E apt-get -qq update
           sudo -E apt-get install zsh -y
           
       - name: 初始化Python
+        if: steps.slot.outputs.run == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: "3.10"
           
       - name: 开始
+        id: sync
+        if: steps.slot.outputs.run == 'true'
         env:
             CONFIG: ${{ secrets.CONFIG }}
             AES_KEY: ${{ secrets.AES_KEY }}
@@ -33,15 +88,22 @@ jobs:
           pip3 install requests pytz pycryptodome
           python3 main.py
 
-      - name: persist tokens 
+      - name: 保存令牌和完成记录
+        if: ${{ !cancelled() && steps.slot.outputs.run == 'true' && steps.sync.outcome != 'skipped' }}
+        env:
+          SCHEDULED_SLOT: ${{ steps.slot.outputs.key }}
+          SYNC_OUTCOME: ${{ steps.sync.outcome }}
         run: |
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
-          git add .
-          # 检查是否有文件变动，只有在有变动时才执行 commit 和 push
-          if [ -n "$(git status --porcelain)" ]; then
-            git commit -m "persist tokens trigger by ${{ github.event_name }}"
-            git push origin master
-          else
-            echo "No changes to commit"
+          if [[ -f encrypted_tokens.data ]]; then
+            git add -- encrypted_tokens.data
+          fi
+          if [[ -n "$SCHEDULED_SLOT" && "$SYNC_OUTCOME" == success ]]; then
+            printf '%s\n' "$SCHEDULED_SLOT" > .github/last-successful-step-slot
+            git add -- .github/last-successful-step-slot
+          fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Record step sync (${{ github.event_name }})"
+            git push origin HEAD:master
           fi
